@@ -263,6 +263,46 @@ function nameTaken(runtime: Runtime, record: UploadRecord): boolean {
   return false;
 }
 
+// A record this old with nothing on disk and no torrent behind it is an upload
+// somebody registered and walked away from. It stops holding its name.
+export const STALE_UPLOAD_MS = 24 * 60 * 60 * 1000;
+
+// Another upload already registered under the same top-level entry.
+//
+// nameTaken covers torrents the queue knows. Two uploads that are both still
+// open are known to nobody but this module, and one download dir is all a
+// daemon has: two members who each call their torrent "album" would write into
+// the same folder, and each would see the other's bytes as its own `have`. The
+// first to register holds the name until its upload is deleted or goes stale.
+async function nameHeldByUpload(runtime: Runtime, env: UploadEnv, record: UploadRecord): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await fs.readdir(dirOf(env));
+  } catch {
+    return false;
+  }
+  const root = rootOf(runtime);
+  const top = record.files[0]!.disk[0]!;
+  for (const file of names) {
+    const hash = /^([0-9a-f]{40})\.torrent$/.exec(file)?.[1];
+    if (!hash || hash === record.infoHash) continue;
+    const other = await loadRecord(env, hash);
+    if (!other || other.files[0]!.disk[0] !== top) continue;
+    // One the queue has is nameTaken's to judge, by where its data really is.
+    if (uploadState(runtime, hash).state !== "open") continue;
+    const onDisk = await fs.lstat(path.join(root, top)).then(
+      () => true,
+      () => false,
+    );
+    const age = await fs.stat(recordPath(env, hash)).then(
+      (st) => Date.now() - st.mtimeMs,
+      () => Infinity,
+    );
+    if (onDisk || age < STALE_UPLOAD_MS) return true;
+  }
+  return false;
+}
+
 // --- the files on disk ------------------------------------------------------
 
 // A file's size on disk: -1 when it is absent, or when what is there is not a
@@ -404,6 +444,7 @@ export async function registerUpload(
   const root = rootOf(runtime);
   if (record.files.some((file) => diskPath(root, file) === null)) return UNSAFE_PATH;
   if (nameTaken(runtime, record)) return NAME_TAKEN;
+  if (await nameHeldByUpload(runtime, env, record)) return NAME_TAKEN;
 
   const sizes = await sizesOnDisk(root, record);
   // Nothing more is written once the queue has it, so there is nothing to

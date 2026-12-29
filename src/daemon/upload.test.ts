@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fs, existsSync } from "node:fs";
 import {
+  STALE_UPLOAD_MS,
   RESERVE_BYTES,
   deleteUpload,
   diskPath,
@@ -810,5 +811,60 @@ describe("uploads", () => {
       }
       expect(existsSync(file)).toBe(false);
     });
+  });
+});
+
+describe("two uploads under one name", () => {
+  let tmp: string;
+  let dir: string;
+  let env: UploadEnv;
+  let runtime: Runtime;
+
+  beforeEach(async () => {
+    tmp = await fs.mkdtemp(path.join(os.tmpdir(), "torlink-upload-"));
+    dir = path.join(tmp, "downloads");
+    env = { dir: path.join(tmp, "records"), statfs: ROOMY };
+    runtime = fakeRuntime(dir).runtime;
+  });
+  afterEach(async () => {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const first = craft("album", [{ path: ["one.bin"], length: 4 }]);
+  const second = craft("album", [{ path: ["one.bin"], length: 4 }], { "piece length": 32768 });
+  const elsewhere = craft("other", [{ path: ["one.bin"], length: 4 }]);
+
+  it("gives the name to the first, so the second cannot write into its folder", async () => {
+    const a = await registerUpload(runtime, first, env);
+    expect(a.status).toBe(200);
+    const b = await registerUpload(runtime, second, env);
+    expect(b).toEqual({ status: 409, body: { error: "name already in use by another torrent" } });
+    // The second was never recorded, so it has nothing to PUT to.
+    const hashes = await fs.readdir(env.dir!);
+    expect(hashes).toHaveLength(1);
+    // A different name is nobody's business, and the first can register again.
+    expect((await registerUpload(runtime, elsewhere, env)).status).toBe(200);
+    expect((await registerUpload(runtime, first, env)).status).toBe(200);
+  });
+
+  it("frees the name when the first upload is deleted", async () => {
+    const a = listingOf(await registerUpload(runtime, first, env));
+    expect((await deleteUpload(runtime, a.infoHash, env)).status).toBe(200);
+    expect((await registerUpload(runtime, second, env)).status).toBe(200);
+  });
+
+  it("stops holding a name for an upload nobody came back to, unless its bytes are still there", async () => {
+    const a = listingOf(await registerUpload(runtime, first, env));
+    const record = path.join(env.dir!, `${a.infoHash}.torrent`);
+    const old = new Date(Date.now() - STALE_UPLOAD_MS - 60_000);
+
+    // Old, but it wrote something: the folder is its.
+    await putUpload(runtime, a.infoHash, 0, 0, chunks("ab"), 2, env);
+    await fs.utimes(record, old, old);
+    expect((await registerUpload(runtime, second, env)).status).toBe(409);
+
+    // Old and empty-handed: the name is free again.
+    await fs.rm(path.join(dir, "album"), { recursive: true, force: true });
+    expect((await registerUpload(runtime, second, env)).status).toBe(200);
   });
 });
