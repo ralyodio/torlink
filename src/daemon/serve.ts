@@ -17,6 +17,14 @@ import { parseDuration } from "../util/duration";
 import { logNetwork, validPort } from "../download/network";
 import type { NetworkPatch } from "../download/engine";
 import { VERSION } from "../version";
+import {
+  deleteUpload,
+  finishUpload,
+  getUpload,
+  putUpload,
+  registerUpload,
+  type UploadEnv,
+} from "./upload";
 
 export { isAuthorized } from "./auth";
 
@@ -308,6 +316,78 @@ export function parseNetworkPatch(bodyText: string): NetworkPatch | null {
   return patch;
 }
 
+const NOT_FOUND: ApiResponse = { status: 404, body: { error: "not found" } };
+
+// /upload/<hash>, /upload/<hash>/finish and /upload/<hash>/<index>. The hash
+// is the 40 hex characters of a v1 info hash, in either case.
+const UPLOAD_ROUTE = /^\/upload\/([0-9a-fA-F]{40})(?:\/(finish|\d+))?$/;
+
+// The JSON half of the upload routes (daemon/upload.ts): register, read,
+// finish, delete. The caller has already checked the token. The bytes of a
+// file do not come through here: see handleUploadPut.
+async function handleUpload(
+  runtime: Runtime,
+  method: string,
+  urlPath: string,
+  bodyText: string,
+  env: UploadEnv,
+): Promise<ApiResponse> {
+  if (urlPath === "/upload") {
+    if (method !== "POST") return NOT_FOUND;
+    const bytes = extractTorrentBytes(bodyText);
+    if (!bytes) return { status: 400, body: { error: "invalid .torrent" } };
+    return registerUpload(runtime, bytes, env);
+  }
+  const route = UPLOAD_ROUTE.exec(urlPath);
+  if (!route) return NOT_FOUND;
+  const hash = route[1]!.toLowerCase();
+  const tail = route[2];
+  if (tail === undefined) {
+    if (method === "GET") return getUpload(runtime, hash, env);
+    if (method === "DELETE") return deleteUpload(runtime, hash, env);
+    return NOT_FOUND;
+  }
+  if (tail === "finish" && method === "POST") {
+    const seedTimeMs = extractSeedTime(bodyText);
+    if (seedTimeMs === null) return { status: 400, body: { error: "invalid seedTime" } };
+    return finishUpload(runtime, hash, seedTimeMs, env);
+  }
+  return NOT_FOUND;
+}
+
+// PUT /upload/<hash>/<index>?offset=<n>: the bytes of one file, written to
+// disk as they arrive. Apart from handleApi because that one is handed its
+// body whole, capped at MAX_BODY_BYTES, and a file is neither small nor
+// something to hold in memory. Still no node:http types: the body is anything
+// that yields chunks.
+//
+// Null means the body was cut off part-way. What arrived is on disk, and there
+// is no one to answer.
+export async function handleUploadPut(
+  runtime: Runtime,
+  token: string | null,
+  urlPath: string,
+  query: string,
+  authHeader: string | undefined,
+  body: AsyncIterable<Uint8Array>,
+  contentLength?: number,
+  env: UploadEnv = {},
+): Promise<ApiResponse | null> {
+  if (!isAuthorized(token, authHeader)) {
+    return { status: 401, body: { error: "unauthorized" } };
+  }
+  const route = UPLOAD_ROUTE.exec(urlPath);
+  const tail = route?.[2];
+  if (!route || tail === undefined || tail === "finish") return NOT_FOUND;
+  // Out of range for a number is out of range for any torrent.
+  const index = Number(tail);
+  // Strict on purpose. A chunk sent with no offset, or one the caller could
+  // not format, must not land at the start of the file.
+  const raw = new URLSearchParams(query).get("offset");
+  const offset = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return putUpload(runtime, route[1]!.toLowerCase(), index, offset, body, contentLength, env);
+}
+
 // Pure request router — no node:http types, so it's trivially testable.
 export async function handleApi(
   runtime: Runtime,
@@ -316,6 +396,7 @@ export async function handleApi(
   urlPath: string,
   authHeader: string | undefined,
   bodyText: string,
+  uploadEnv: UploadEnv = {},
 ): Promise<ApiResponse> {
   if (method === "GET" && urlPath === "/health") {
     return { status: 200, body: { ok: true, version: VERSION } };
@@ -380,7 +461,10 @@ export async function handleApi(
     if (outcome === "not-found") return { status: 404, body: { error: "no such torrent" } };
     return { status: 200, body: { ok: true, id: req.id, action: req.action } };
   }
-  return { status: 404, body: { error: "not found" } };
+  if (urlPath === "/upload" || urlPath.startsWith("/upload/")) {
+    return handleUpload(runtime, method, urlPath, bodyText, uploadEnv);
+  }
+  return NOT_FOUND;
 }
 
 // Read the body up to the size cap. On overflow resolve tooLarge immediately
@@ -418,6 +502,114 @@ function log(message: string): void {
   console.log(`[torlnk serve] ${new Date().toISOString()} ${message}`);
 }
 
+// A PUT refused before its body was read still has that body on the wire.
+// Up to this much of it, Node reads off and drops once the answer is out, and
+// the connection carries on; that is the ordinary case of a chunk sent to the
+// wrong offset, whose 409 says where to send it instead. Past it, or from a
+// caller without the token, the connection is closed on them.
+const DISCARD_MAX_BYTES = 64 * 1024 * 1024;
+
+// The whole HTTP face of `serve`, apart from the listening: one request in,
+// one JSON answer out. Separate from runServe so it can be stood up over a
+// runtime that has no torrent client behind it.
+export function requestListener(
+  runtime: Runtime,
+  token: string | null,
+  uploadEnv: UploadEnv = {},
+): http.RequestListener {
+  return (req, res) => {
+    void (async () => {
+      const method = req.method ?? "GET";
+      const urlPath = (req.url ?? "/").split("?")[0]!;
+      // Tokenless means loopback-bound; require a loopback Host and no Origin
+      // so a hostile webpage can't drive us, by DNS rebinding or a no-cors POST.
+      if (!token && !localRequestOk(req.headers.host, req.headers.origin)) {
+        const why = hostHeaderOk(req.headers.host) ? "origin" : "host";
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `forbidden ${why}` }));
+        log(`${method} ${urlPath} -> 403 (${why})`);
+        return;
+      }
+      // A file's bytes go from the socket to the disk; they are never read
+      // into a body first, and MAX_BODY_BYTES is not theirs.
+      if (method === "PUT" && urlPath.startsWith("/upload/")) {
+        const query = (req.url ?? "").split("?").slice(1).join("?");
+        const declared = req.headers["content-length"];
+        const contentLength =
+          declared !== undefined && /^\d+$/.test(declared) ? Number(declared) : undefined;
+        let out: ApiResponse | null;
+        try {
+          out = await handleUploadPut(
+            runtime,
+            token,
+            urlPath,
+            query,
+            req.headers.authorization,
+            req,
+            contentLength,
+            uploadEnv,
+          );
+        } catch {
+          out = { status: 500, body: { error: "internal error" } };
+        }
+        if (!out) {
+          res.destroy();
+          log(`${method} ${urlPath} -> cut off`);
+          return;
+        }
+        // Whatever of the body is still to come. Untouched and small, from a
+        // caller with the token: left for Node to drop. Anything else (given
+        // up on part-way, of no stated size, or nobody we know): closed.
+        const unread = !req.complete;
+        const leave =
+          unread &&
+          !req.readableDidRead &&
+          contentLength !== undefined &&
+          contentLength <= DISCARD_MAX_BYTES &&
+          isAuthorized(token, req.headers.authorization);
+        const close = unread && !leave;
+        res.writeHead(out.status, {
+          "Content-Type": "application/json",
+          ...(close ? { Connection: "close" } : {}),
+        });
+        res.end(JSON.stringify(out.body));
+        if (close) res.once("finish", () => req.destroy());
+        log(`${method} ${urlPath} -> ${out.status}`);
+        return;
+      }
+      const body = method === "POST" ? await readBody(req) : { text: "", tooLarge: false };
+      if (body.tooLarge) {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: "body too large" }));
+        res.once("finish", () => req.destroy());
+        log(`${method} ${urlPath} -> 413`);
+        return;
+      }
+      const bodyText = body.text;
+      let out: ApiResponse;
+      try {
+        out = await handleApi(
+          runtime,
+          token,
+          method,
+          urlPath,
+          req.headers.authorization,
+          bodyText,
+          uploadEnv,
+        );
+      } catch {
+        out = { status: 500, body: { error: "internal error" } };
+      }
+      const payload = JSON.stringify(out.body);
+      res.writeHead(out.status, { "Content-Type": "application/json" });
+      res.end(payload);
+      if (method !== "GET" || urlPath !== "/health") {
+        log(`${method} ${urlPath} -> ${out.status}`);
+      }
+    })();
+  };
+}
+
 export async function runServe(options: ServeOptions = {}): Promise<void> {
   const port = options.port ?? DEFAULT_API_PORT;
   const host = options.host ?? "127.0.0.1";
@@ -440,42 +632,7 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
   // own limit (set over the API), and does nothing at all otherwise.
   startSeedReaper(runtime.queue, options.seedTimeMs ?? 0, { deleteFiles: options.deleteFiles, log });
 
-  const server = http.createServer((req, res) => {
-    void (async () => {
-      const method = req.method ?? "GET";
-      const urlPath = (req.url ?? "/").split("?")[0]!;
-      // Tokenless means loopback-bound; require a loopback Host and no Origin
-      // so a hostile webpage can't drive us, by DNS rebinding or a no-cors POST.
-      if (!token && !localRequestOk(req.headers.host, req.headers.origin)) {
-        const why = hostHeaderOk(req.headers.host) ? "origin" : "host";
-        res.writeHead(403, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: `forbidden ${why}` }));
-        log(`${method} ${urlPath} -> 403 (${why})`);
-        return;
-      }
-      const body = method === "POST" ? await readBody(req) : { text: "", tooLarge: false };
-      if (body.tooLarge) {
-        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
-        res.end(JSON.stringify({ error: "body too large" }));
-        res.once("finish", () => req.destroy());
-        log(`${method} ${urlPath} -> 413`);
-        return;
-      }
-      const bodyText = body.text;
-      let out: ApiResponse;
-      try {
-        out = await handleApi(runtime, token, method, urlPath, req.headers.authorization, bodyText);
-      } catch {
-        out = { status: 500, body: { error: "internal error" } };
-      }
-      const payload = JSON.stringify(out.body);
-      res.writeHead(out.status, { "Content-Type": "application/json" });
-      res.end(payload);
-      if (method !== "GET" || urlPath !== "/health") {
-        log(`${method} ${urlPath} -> ${out.status}`);
-      }
-    })();
-  });
+  const server = http.createServer(requestListener(runtime, token));
 
   await new Promise<void>((resolve) => {
     server.listen(port, host, () => {

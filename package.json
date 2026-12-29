@@ -1,6 +1,6 @@
 {
   "name": "@profullstack/torlink",
-  "version": "1.13.0",
+  "version": "1.13.1",
   "description": "A sleek, zero-setup torrent finder and downloader that lives right in your terminal. (profullstack fork)",
   "type": "module",
   "bin": {

@@ -88,6 +88,16 @@ Either can carry a `seedTime` for that one torrent, in the same grammar as `--se
 
     POST /control {"id":"<info hash>","action":"seed-time","seedTime":"30d"}
 
+A magnet is no use for files nobody else has yet: there is no one to fetch them from. For those, send the files themselves and let the daemon seed what it was given:
+
+    POST   /upload {"torrent":"<base64>"}
+    PUT    /upload/<info hash>/<index>?offset=<n>
+    POST   /upload/<info hash>/finish
+    GET    /upload/<info hash>
+    DELETE /upload/<info hash>
+
+Registering answers with the torrent's files, each with an `index`, its `length`, and `have`, the bytes already on disk. `PUT` the raw bytes of a file to its index, in one request or in pieces; a file is only ever written front to back, so after a dropped connection ask again and carry on from `have`. `finish` checks the files against the torrent and starts seeding, and takes the same `seedTime` as `/add`. Files land under the download folder at the paths the torrent names and nowhere else, and a torrent whose paths try to leave it is refused. `DELETE` drops an upload that was never finished, with what was sent for it; once a torrent is in the queue it is removed through `/control` like any other.
+
 ### Binding to a VPN or interface
 
 If torrents should only ever leave through one interface, name it:

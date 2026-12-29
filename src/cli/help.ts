@@ -133,6 +133,19 @@ api
                            changes them in place, no restart; null clears a
                            field
 
+upload (files only you have: send them, then seed them)
+  POST /upload             {"torrent":"<b64>"}  register; lists each file with
+                           "index", "path", "length" and "have" (bytes on disk)
+  GET  /upload/<hash>      the same listing; "state" is open, checking or
+                           seeding
+  PUT  /upload/<hash>/<index>?offset=<n>
+                           the raw bytes of one file from <n>, written as they
+                           arrive; resume from "have"
+  POST /upload/<hash>/finish
+                           every file whole: check them on disk and seed;
+                           takes "seedTime" as /add does
+  DELETE /upload/<hash>    drop an unfinished upload and its files
+
 flags
   --port <n>               default 9161
   --host <addr>            default 127.0.0.1

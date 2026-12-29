@@ -28,6 +28,11 @@ export const seedsFile = path.join(dataDir, "seeds.json");
 // verify the on-disk file locally instead of re-fetching it from the swarm.
 export const torrentsDir = path.join(dataDir, "torrents");
 
+// The .torrent of each upload registered over the API (daemon/upload.ts), one
+// per info hash. Apart from torrentsDir on purpose: the queue deletes from
+// there when a torrent is removed, and an upload's record outlives that.
+export const uploadsDir = path.join(dataDir, "uploads");
+
 // Armed just before boot hands saved state to the torrent engine, disarmed
 // once the boot settles; see download/bootguard.ts.
 export const bootMarkerFile = path.join(dataDir, "boot.marker");
